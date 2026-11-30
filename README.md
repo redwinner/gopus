@@ -1,196 +1,294 @@
-# gopus - Pure Go Opus Implementation
+# rtc-libopus-go
 
-A pure Go implementation of the Opus audio codec.
+A pure-Go port of [libopus](https://gitlab.xiph.org/xiph/opus) — the reference
+implementation of the Opus audio codec (RFC 6716, v1.6.1 sources). No CGO, no
+external dependencies: the decoder and encoder are written from scratch in Go
+and verified bit-exactly against the C reference.
 
-## Overview
-
-This is a complete pure Go implementation of the Opus audio codec. Opus is a totally open, royalty-free, highly versatile audio codec designed for interactive speech and music transmission over the Internet.
+```go
+import opus "github.com/redwinner/gopus"
+```
 
 ## Status
 
-**Current Status: Complete Implementation**
+| Area | Status | Notes |
+| --- | --- | --- |
+| Top-level encoder (SILK / CELT / hybrid) | Implemented | Mode, bandwidth and rate decisions, tonality analysis + MLP music/speech decision, CBR/VBR/CVBR, DTX, in-band FEC |
+| Top-level decoder | Implemented | SILK / CELT / hybrid, PLC, in-band FEC, resampling to 8/12/16/24 kHz |
+| PCM formats | Implemented | `int16`, 24-bit in `int32`, `float32` (±1.0) for both encoder and decoder |
+| Multistream / surround | Implemented | Mapping families 0 (mono/stereo), 1 (Vorbis 1–8 ch), 2 (Ambisonics), 255 (discrete) |
+| Packet analysis, padding, repacketizer | Implemented | `PacketGet*`, `PacketPad/Unpad`, `Repacketizer` |
+| DRED / OSCE / DNN | API only | Constructors succeed; parse/process/decode return `ErrUnimplemented` |
+| QEXT | API only | CTLs accepted; extension not wired into the bitstream |
+| Ambisonics projection codec | API only | `ProjectionEncoder` / `ProjectionDecoder` validate arguments, encode/decode return `ErrUnimplemented` |
+| Redundancy frames on mode switches | Not ported | Only 5 ms redundancy for SILK↔CELT transitions is missing |
+| SIMD / assembly | Not present | Plain Go; floats follow the C build's `-ffp-contract=off` semantics so results match bit for bit |
+| Fixed-point build | Not present | The port follows the float build of libopus |
 
-### Implemented Features
+## Requirements
 
-- ✅ Core constants and type definitions
-- ✅ Error handling
-- ✅ Packet parsing (TOC parsing, frame info extraction)
-- ✅ Encoder/decoder with full CTL support
-- ✅ Range encoder/decoder (entropy coding)
-- ✅ DSP math utilities and FFT/MDCT transforms
-- ✅ **CELT codec** (music/audio mode)
-- ✅ **SILK codec** (speech mode)
-  - ✅ Floating-point (FLP) implementation
-  - ✅ Fixed-point (FIX) implementation
-  - ✅ Processing mode selection (ModeFloat / ModeFixed)
-  - ✅ LPC analysis (Levinson-Durbin, Burg)
-  - ✅ Pitch estimation
-  - ✅ LTP (Long-Term Prediction)
-  - ✅ NSQ (Noise Shaping Quantizer)
-  - ✅ SIMD optimizations (AMD64, ARM, ARM64, Xtensa, MIPS)
-- ✅ **Hybrid mode** (combined SILK+CELT)
-- ✅ Mode switching logic
-- ✅ Resampler (8/12/16/24/48 kHz)
-- ✅ Stereo processing (Mid-Side, Intensity)
-- ✅ FEC (Forward Error Correction)
-- ✅ DTX (Discontinuous Transmission)
-- ✅ PLC (Packet Loss Concealment)
-- ✅ Repacketizer
-- ✅ Comprehensive tests and benchmarks
+- Go 1.21 or newer
+- No third-party dependencies, no CGO, no cgo toolchain
 
-## Installation
+## Install
 
 ```bash
 go get github.com/redwinner/gopus
 ```
 
-## Usage
+## Quick start
 
-### Basic Encoding
-
-```go
-package main
-
-import (
-    "log"
-    "github.com/redwinner/gopus"
-)
-
-func main() {
-    // Create encoder
-    enc, err := gopus.NewEncoder(48000, 2, gopus.ApplicationAudio)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer enc.Close()
-
-    // Set parameters
-    enc.SetBitrate(128000)
-    enc.SetComplexity(10)
-
-    // Encode
-    pcm := make([]int16, 960) // 20ms @ 48kHz stereo
-    opusData := make([]byte, 1275)
-    
-    n, err := enc.Encode(pcm, opusData)
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    // opusData[:n] contains the encoded frame
-}
-```
-
-### Basic Decoding
+### Encoding
 
 ```go
 package main
 
 import (
-    "log"
-    "github.com/redwinner/gopus"
+	"log"
+
+	opus "github.com/redwinner/gopus"
 )
 
 func main() {
-    // Create decoder
-    dec, err := gopus.NewDecoder(48000, 2)
-    if err != nil {
-        log.Fatal(err)
-    }
-    defer dec.Close()
+	enc, err := opus.NewEncoder(48000, 2, opus.Audio,
+		opus.WithBitrate(64000), opus.WithVBR(true), opus.WithComplexity(10))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer enc.Close()
 
-    // Decode
-    pcmOut := make([]int16, 960)
-    n, err := dec.Decode(opusData, pcmOut, false)
-    if err != nil {
-        log.Fatal(err)
-    }
-    
-    // pcmOut[:n*channels] contains the decoded samples
+	// One 20 ms frame of interleaved stereo PCM at 48 kHz.
+	frame := make([]int16, 960*2)
+
+	pkt, err := enc.Encode(frame)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if len(pkt) <= 2 {
+		// DTX: the frame was suppressed, nothing needs to be transmitted.
+		return
+	}
+	_ = pkt // send pkt
 }
 ```
 
-## Supported Sample Rates
+`Encode`, `Encode24` and `EncodeFloat` take one frame and return a freshly
+allocated packet. The frame duration is derived from `len(pcm)/channels` and
+must be 2.5, 5, 10, 20, 40 or 60 ms.
 
-- 8000 Hz (Narrowband)
-- 12000 Hz (Mediumband)
-- 16000 Hz (Wideband)
-- 24000 Hz (Superwideband)
-- 48000 Hz (Fullband)
+### Decoding
 
-## Supported Channels
+```go
+dec, err := opus.NewDecoder(48000, 2)
+if err != nil {
+	log.Fatal(err)
+}
+defer dec.Close()
 
-- Mono (1 channel)
-- Stereo (2 channels)
+pcm, err := dec.Decode(pkt, false) // []int16, interleaved
+if err != nil {
+	log.Fatal(err)
+}
 
-## Architecture
-
-```
-gopus/
-├── opus.go           # Main API
-├── encoder.go        # Encoder implementation
-├── decoder.go        # Decoder implementation
-├── packet.go         # Packet parsing
-├── errors.go         # Error definitions
-├── const.go          # Constants
-├── types.go          # Type definitions
-├── celt/             # CELT codec (music/audio mode)
-│   ├── entenc.go     # Range encoder
-│   └── entdec.go     # Range decoder
-├── silk/             # SILK codec (speech mode)
-│   ├── silk_encoder.go   # Encoder main flow
-│   ├── silk_decoder.go  # Decoder main flow
-│   ├── lpc.go        # LPC analysis
-│   ├── pitch.go      # Pitch estimation
-│   ├── ltp_enhanced.go  # LTP (Long-Term Prediction)
-│   ├── nsq.go        # Noise shaping quantizer
-│   ├── codebooks.go  # Codebook functions
-│   ├── fixed/        # Fixed-point implementation
-│   │   ├── arith_FIX.go        # Fixed-point arithmetic
-│   │   ├── autocorr_FIX.go     # Autocorrelation
-│   │   ├── schur_FIX.go        # Schur recursion
-│   │   └── burg_modified_FIX.go # Modified Burg algorithm
-│   ├── float/        # Floating-point implementation
-│   │   ├── autocorr_FLP.go     # Autocorrelation
-│   │   ├── burg_FLP.go         # Burg algorithm
-│   │   └── ltp_FLP.go          # LTP analysis
-│   ├── simd_ops_*.go   # SIMD optimizations (AMD64, ARM, ARM64, Xtensa, MIPS)
-│   └── c_ref/        # Reference C implementations
-└── dsp/              # DSP utilities
-    ├── math.go       # Math operations
-    └── fft.go        # FFT/MDCT transforms
+// On packet loss, ask for concealment from the next packet's in-band FEC:
+pcm, err = dec.Decode(nil, true)
 ```
 
-## Testing
+Use `DecodeTo` / `Decode24To` / `DecodeFloatTo` to decode into a caller-owned
+slice and avoid an allocation per packet. The returned sample count is
+`len(pcm)/channels`.
+
+### Errors
+
+Errors are typed and comparable with `errors.Is`; the negative error codes of
+the C API are preserved:
+
+```go
+if errors.Is(err, opus.ErrBadArg) {
+	// invalid sample rate, channel count, frame size, ...
+}
+code := opus.ErrorCode(err) // 0, -1 (ErrBadArg), -4 (ErrInvalidPacket), ...
+```
+
+Sentinel values: `ErrOK`, `ErrBadArg`, `ErrBufferTooSmall`, `ErrInternalError`,
+`ErrInvalidPacket`, `ErrUnimplemented`, `ErrInvalidState`, `ErrAllocFail`.
+
+## API overview
+
+Constructors and configuration follow Go conventions: functional options
+instead of the C variadic `opus_encoder_ctl`, typed `Set*`/getter methods
+instead of numeric request codes.
+
+### Encoder
+
+| Symbol | Description |
+| --- | --- |
+| `NewEncoder(rate, channels, app, opts...)` | 8/12/16/24/48 kHz, 1–2 channels |
+| `Encode` / `Encode24` / `EncodeFloat` | Encode one frame |
+| `Lookahead`, `MaxPacketBytes`, `SampleRate`, `Channels` | Static properties |
+| `SetBitrate`, `SetVBR`, `SetVBRConstraint`, `SetComplexity` | Rate control |
+| `SetApplication`, `SetBandwidth`, `SetMaxBandwidth`, `SetSignal` | Coding mode hints |
+| `SetForceMode`, `SetForceChannels`, `SetExpertFrameDuration` | Expert controls |
+| `SetInbandFEC`, `SetPacketLossPerc`, `SetDTX`, `InDTX` | Loss/D TX behaviour |
+| `SetGain`, `SetLSBDepth`, `SetPhaseInversionDisabled`, `SetPredictionDisabled`, `SetLFE`, `SetEnergyMask` | Fine tuning |
+| `FinalRange`, `VoiceRatio`, `Reset`, `Close` | Diagnostics and lifecycle |
+
+`EncoderOption` values mirror the same settings: `WithBitrate`, `WithVBR`,
+`WithVBRConstraint`, `WithComplexity`, `WithBandwidth`,
+`WithMaxBandwidth`, `WithSignal`, `WithInbandFEC`, `WithPacketLossPerc`,
+`WithDTX`, `WithForceMode`, `WithForceChannels`, `WithLSBDepth`,
+`WithExpertFrameDuration`, `WithGain`, `WithMaxPacketBytes`,
+`WithPhaseInversionDisabled`, `WithPredictionDisabled`, `WithIgnoreExtensions`,
+plus the not-yet-wired `WithDREDDuration`, `WithDNNBlob` and `WithQEXT`.
+
+### Decoder
+
+| Symbol | Description |
+| --- | --- |
+| `NewDecoder(rate, channels)` | 8/12/16/24/48 kHz, 1–2 channels |
+| `Decode`, `Decode24`, `DecodeFloat` | Decode a packet, allocating the output |
+| `DecodeTo`, `Decode24To`, `DecodeFloatTo` | Decode into a caller slice |
+| `SetGain`, `Gain`, `SetComplexity`, `Complexity` | Runtime settings |
+| `SetPhaseInversionDisabled`, `SetIgnoreExtensions` | Bitstream tolerance |
+| `LastPacketDuration`, `Pitch`, `Bandwidth`, `FinalRange`, `GetNbSamples` | Diagnostics |
+| `Reset`, `Close` | Lifecycle |
+
+### Multistream
+
+| Symbol | Description |
+| --- | --- |
+| `NewMultiStreamEncoder(rate, ch, streams, coupled, mapping, app, opts...)` | Explicit stream layout |
+| `NewSurroundMultiStreamEncoder(rate, ch, mappingFamily, app, opts...)` | 5.1/7.1 (family 1), Ambisonics (family 2), discrete (255) |
+| `NewMultiStreamDecoder(rate, ch, streams, coupled, mapping)` | Matching decoder |
+| `EncoderState(i)` / `DecoderState(i)` | Per-stream `Encoder` / `Decoder` for CTLs |
+
+### Packets and repacketization
+
+| Symbol | Description |
+| --- | --- |
+| `PacketGetBandwidth`, `PacketGetNbChannels`, `PacketGetNbFrames` | Parse the TOC byte |
+| `PacketGetSamplesPerFrame`, `PacketGetNbSamples`, `PacketHasLBRR` | Frame/decoder information |
+| `PacketPad`, `PacketUnpad` | CBR padding |
+| `MultistreamPacketPad`, `MultistreamPacketUnpad` | Padding for multistream packets |
+| `NewRepacketizer`, `Add`, `Get`, `GetRange`, `NumFrames`, `Reset` | Merge/split packets |
+
+## Supported parameters
+
+- **Sample rates**: 8000, 12000, 16000, 24000, 48000 Hz
+- **Channels**: 1–2 for the plain encoder/decoder; up to 255 via multistream
+- **Frame durations**: 2.5, 5, 10, 20, 40, 60 ms
+- **Applications**: `VoIP`, `Audio`, `RestrictedLowDelay`, `RestrictedSilk`, `RestrictedCelt`
+- **Bandwidths**: `BandwidthNarrowband` … `BandwidthFullband`
+- **Constants**: `Auto` (-1000) and `BitrateMax` (-1) are accepted wherever the C API accepts `OPUS_AUTO` / `OPUS_BITRATE_MAX`; numeric enum values match `opus_defines.h`
+
+## Repository layout
+
+```
+src/                          Go module (the library)
+├── opus.go                   Package documentation
+├── opus_encoder.go           Encoder + EncoderOption
+├── opus_encode_native.go     Top-level encode flow (opus_encoder.c)
+├── opus_decoder.go           Decoder
+├── opus_decode_frame.go      Frame decode / PLC / FEC (opus_decoder.c)
+├── analysis.go               Tonality analysis (analysis.c, float build)
+├── mlp.go                    Music/speech decision network (mlp.c)
+├── packet.go                 TOC parsing, padding, packet helpers
+├── repacketizer.go           Merge/split packets
+├── multistream.go            Multistream + surround/Ambisonics mapping
+├── projection.go             Ambisonics projection (stub, ErrUnimplemented)
+├── dred.go                   DRED decoder (stub, ErrUnimplemented)
+├── opus_defines.go           Applications, bandwidths, signals, frame sizes
+├── opus_errors.go            OpusError and Err* sentinels
+├── opus_softclip.go          Soft clipper
+├── opus_smooth_fade.go       Fade helpers
+├── internal/celt/            CELT: entropy coder, MDCT/FFT, bands, rate, VQ, PLC
+├── internal/silk/            SILK: encoder, decoder, resampler, NSQ, LPC, PLC/CNG
+└── testdata/                 Golden data generated from the C reference
+
+demo/                         Separate Go module (replace ../src)
+├── cmd/main.go               WAV -> Ogg Opus (RFC 7845)
+├── cmd/ogg2wav/main.go       Ogg Opus -> WAV
+└── res/                      Sample audio: source .mp3, 48 kHz .wav, encoded .ogg, decoded .wav
+
+tools/silkgen/                C reference harnesses and generators
+├── *_harness.c               Emit golden output with the C libopus
+├── gen_silk_tables.py        Regenerate SILK tables
+└── resamp_ref.c              Resampler reference
+```
+
+## Bit-exact testing
+
+The test suite compares Go output byte for byte against the C reference. Golden
+files live in `src/testdata` and are produced by the harnesses in
+`tools/silkgen` (encoder, decoder, ctl, multistream, analysis). The encoder
+golden matrix covers 8/12/24/48 kHz, mono/stereo, 2.5/10/20 ms frames,
+complexity 5/7/9, all applications and mid-stream bitrate switches; decoded PCM
+and `final range` are compared as well.
 
 ```bash
-cd gopus
+cd src
 go test ./...
 ```
 
-## API Compatibility
+To regenerate a golden file you need the libopus source tree with a static
+library plus a C compiler; the tree is not vendored in this repository:
 
-This implementation aims to be compatible with the standard libopus API where possible, while providing idiomatic Go interfaces.
+```bash
+clang -O2 -ffp-contract=off -o /tmp/opus_enc_harness \
+  tools/silkgen/opus_enc_harness.c \
+  -Ithirdparty/opus/include thirdparty/opus/build-nofma/libopus.a -lm
+/tmp/opus_enc_harness > src/testdata/opus_enc_golden.txt
+```
+
+`-ffp-contract=off` matters: the Go port keeps every product separate so that
+FMA contraction on arm64 cannot change the last bits.
+
+## Demos
+
+`demo` is its own module and points at `src` with a `replace` directive, so run
+the commands from `demo/`:
+
+```bash
+cd demo
+
+# WAV (16-bit PCM, 8/12/16/24/48 kHz, mono/stereo) -> Ogg Opus
+go run ./cmd res/jiejiao_48k.wav /tmp/jiejiao.ogg 64000
+
+# Ogg Opus -> WAV (verifies page CRCs and trims the pre-skip)
+go run ./cmd/ogg2wav /tmp/jiejiao.ogg /tmp/jiejiao_dec.wav
+```
+
+The demos implement the minimal Ogg Opus mapping of RFC 7845: an `OpusHead`
+page, an `OpusTags` page, one page per packet and an EOS page with the granule
+position. The bundled `demo/res` audio is about 100 MB; it is only needed to run
+the demos, not to build or test the library.
+
+## Limitations
+
+- DRED / OSCE / DNN: `DREDDecoder`, `Encoder.SetDREDDuration`,
+  `Encoder.SetDNNBlob` and `Decoder.DREDDecode*` exist for API compatibility but
+  return `ErrUnimplemented`.
+- QEXT: the option is accepted and reported back, but the extension is not
+  encoded.
+- Ambisonics projection: `ProjectionEncoder` / `ProjectionDecoder` validate
+  their arguments, but `Encode*` / `Decode*` return `ErrUnimplemented`.
+- Redundancy frames emitted when the encoder switches between SILK and CELT are
+  not ported; in-band FEC for a packet loss is.
+- Multistream family 0 with more than two channels and mapping families other
+  than 0/1/2/255 are rejected with `ErrUnimplemented`.
+- No assembly, no fixed-point build: this is the float build ported line by
+  line, which is what makes the bit-exact comparison possible.
 
 ## License
 
-This implementation is based on the Opus reference implementation by Xiph.Org and Skype Limited, which is licensed under the BSD 3-Clause License.
+The algorithms come from libopus (Xiph.Org Foundation and Skype Limited),
+distributed under the 3-clause BSD license. This repository currently ships no
+`LICENSE` file of its own; the upstream terms are in
+`thirdparty/opus/COPYING` of the parent tree.
 
 ## References
 
-- [Opus Codec](https://opus-codec.org/)
-- [RFC 6716 - Definition of the Opus Audio Codec](https://tools.ietf.org/html/rfc6716)
-- [libopus Reference Implementation](https://gitlab.xiph.org/xiph/opus)
-
-## Contributing
-
-This is a complex project requiring deep understanding of audio coding. Contributions are welcome, especially in the following areas:
-
-- CELT/SILK algorithm implementation
-- Performance optimization
-- Testing and verification against reference implementation
-- Documentation
-
-## Notes
-
-This is a research/educational implementation. For production use, please use the official libopus with CGO bindings for now.
+- [RFC 6716 — Definition of the Opus Audio Codec](https://www.rfc-editor.org/rfc/rfc6716)
+- [RFC 7845 — Ogg Encapsulation for the Opus Audio Codec](https://www.rfc-editor.org/rfc/rfc7845)
+- [opus-codec.org](https://opus-codec.org/)
+- [libopus reference implementation](https://gitlab.xiph.org/xiph/opus)

@@ -1,0 +1,4 @@
+# Demo sample media (large, local only)
+demo/res/
+.comate
+.DS_Store
